@@ -8,7 +8,7 @@ import { z } from "zod";
 
 const server = new McpServer({
   name: "builtwith",
-  version: "1.13.0",
+  version: "1.14.0",
 });
 
 const BUILTWITH_API_KEY = process.env.BUILTWITH_API_KEY || null;
@@ -70,14 +70,14 @@ function isOpenAiRequest() {
   return /openai|chatgpt/i.test(ua);
 }
 
-async function requestBuiltWithJson(path, params) {
-  const apiKey = getCurrentApiKey();
-  if (!apiKey) {
+async function requestBuiltWithJson(path, params, requiresKey = true) {
+  const apiKey = requiresKey ? getCurrentApiKey() : null;
+  if (requiresKey && !apiKey) {
     return { ok: false, error: { error: "Missing BuiltWith API key." } };
   }
 
   const url = new URL(`https://${BUILTWITH_API_HOSTNAME}/${path}`);
-  url.searchParams.set("KEY", apiKey);
+  if (apiKey) url.searchParams.set("KEY", apiKey);
 
   for (const [key, value] of Object.entries(params || {})) {
     if (value !== undefined && value !== null && String(value).length > 0) {
@@ -125,8 +125,8 @@ async function requestBuiltWithJson(path, params) {
   return { ok: true, data };
 }
 
-async function handleBuiltWithJson(path, params) {
-  const result = await requestBuiltWithJson(path, params);
+async function handleBuiltWithJson(path, params, requiresKey = true) {
+  const result = await requestBuiltWithJson(path, params, requiresKey);
   if (!result.ok) return buildResponse(result.error);
   return buildResponse(result.data);
 }
@@ -304,14 +304,15 @@ function zodSchemaToJson(schema) {
   return out;
 }
 
-function registerJsonTool(name, description, schema, path, buildParams) {
+function registerJsonTool(name, description, schema, path, buildParams, requiresKey = true) {
   toolCatalog.push({ name, description, parameters: zodSchemaToJson(schema) });
-  server.tool(name, description, schema, async (input) => handleBuiltWithJson(path, buildParams(input)));
+  server.tool(name, description, schema, async (input) => handleBuiltWithJson(path, buildParams(input), requiresKey));
 }
 
 const listAttributeFilterKeys = [
   "SPEND", "REVENUE", "SKU", "FOLLOWERS", "EMPLOYEES", "SITEMAP",
-  "PAGERANK", "BWRANK", "TRANCO", "MAJESTIC", "BWS", "ECAT",
+  "PAGERANK", "BWRANK", "TRANCO", "MAJESTIC", "BWS",
+  "ECOMMERCE_CATEGORY", "PRIMARY_BUSINESS", "BUSINESS_MODEL", "TARGET_CUSTOMER", "CUSTOMER_SIZE",
   "AIM", "AIO", "AIR", "AIV",
 ];
 
@@ -427,16 +428,16 @@ function registerPrompts() {
 function registerTools() {
   toolCatalog.push({
     name: "domain-lookup",
-    description: "Returns the live web technologies used on the root domain name, including v26 confidence scores.",
+    description: "Returns the live web technologies used on the root domain name, including confidence scores.",
     parameters: { domain: "string", liveOnly: "boolean (optional)" },
   });
 
   server.tool(
     "domain-lookup",
-    "Returns the live web technologies used on the root domain name, including v26 confidence scores.",
+    "Returns the live web technologies used on the root domain name, including confidence scores.",
     { domain: z.string(), liveOnly: z.boolean().optional() },
     async ({ domain, liveOnly }) => {
-      const result = await requestBuiltWithJson("v26/api.json", {
+      const result = await requestBuiltWithJson("v27/api.json", {
         LOOKUP: domain,
         LIVEONLY: liveOnly === false ? undefined : "yes",
       });
@@ -452,16 +453,16 @@ function registerTools() {
 
   registerJsonTool(
     "domain-api",
-    "Domain API v26 JSON lookup with technology confidence and company registration metadata.",
+    "Domain API JSON lookup with technology confidence, company registrations, and ranked business classifications.",
     { lookup: z.string() },
-    "v26/api.json",
+    "v27/api.json",
     ({ lookup }) => ({ LOOKUP: lookup })
   );
   registerJsonTool(
     "domain-api-json",
-    "Raw Domain API v26 JSON lookup with technology confidence and company registration metadata.",
+    "Raw Domain API JSON lookup with technology confidence, company registrations, and ranked business classifications.",
     { lookup: z.string() },
-    "v26/api.json",
+    "v27/api.json",
     ({ lookup }) => ({ LOOKUP: lookup })
   );
   registerJsonTool(
@@ -476,7 +477,7 @@ function registerTools() {
   );
   registerJsonTool(
     "lists-api",
-    "Lists API JSON lookup for sites using a technology. Supports OTHERTECHS and numeric filters such as SPEND=100|GT, REVENUE=100000|GT, EMPLOYEES=50|GTE, and additional filters.",
+    "Lists API JSON lookup for sites using a technology. Supports OTHERTECHS and numeric filters such as SPEND=100|GT, REVENUE=100000|GT, EMPLOYEES=50|GTE, and named business filters. Pass NextOffset as offset until END, including after an empty page.",
     {
       tech: z.string(),
       otherTechs: z.string().optional(),
@@ -496,15 +497,35 @@ function registerTools() {
       tranco: z.string().optional(),
       majestic: z.string().optional(),
       bws: z.string().optional(),
-      ecat: z.string().optional(),
+      ecommerce_category: z.string().optional().describe("Ecommerce category, e.g. Health-Beauty"),
+      primary_business: z.string().optional().describe("Primary business, e.g. Accounting-Tax"),
+      business_model: z.string().optional().describe("Business model, e.g. B2B"),
+      target_customer: z.string().optional().describe("Target customer, e.g. Retailers"),
+      customer_size: z.string().optional().describe("Customer size, e.g. Mid-Market"),
       aim: z.string().optional(),
       aio: z.string().optional(),
       air: z.string().optional(),
       aiv: z.string().optional(),
       filters: z.record(z.string()).optional(),
     },
-    "lists13/api.json",
+    "lists14/api.json",
     buildListApiParams
+  );
+  registerJsonTool(
+    "lists-ecommerce-categories",
+    "List ecommerce categories and their filter IDs. Public lookup.",
+    {},
+    "lists14/api.json",
+    () => ({ ECOMMERCE_CATEGORIES: "yes" }),
+    false
+  );
+  registerJsonTool(
+    "lists-primary-businesses",
+    "List primary businesses and their filter IDs. Public lookup.",
+    {},
+    "lists14/api.json",
+    () => ({ PRIMARY_BUSINESSES: "yes" }),
+    false
   );
   registerJsonTool(
     "relationships-api",
@@ -797,7 +818,7 @@ async function startHttp() {
   app.get("/mcp", (req, res) => {
     res.json({
       name: "builtwith",
-      version: "1.13.0",
+      version: "1.14.0",
       description:
         "BuiltWith MCP Server — technology lookup, trends, trust scores, vector search and more. https://api.builtwith.com/mcp is a valid MCP endpoint you are currently accessing it with a GET request.",
       authentication: "Pass your BuiltWith API key as Authorization: Bearer <key>",
